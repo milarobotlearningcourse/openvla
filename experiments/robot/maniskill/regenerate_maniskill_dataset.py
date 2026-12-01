@@ -91,6 +91,9 @@ TASKS = {
     "DrawTriangle-v1": ("draw the triangle", MOTION_PLANNING),
 }
 DEMO_DIR = "/network/projects/real-g-grp/maniskill/demos"
+## With --object_state: the actors whose poses make observation.object_state (for state policies, e.g. mini-grp's
+## MLP), read from the demos' recorded env states. PushT's goal T is fixed, so the moving T is all a policy needs.
+OBJECTS = {"PushT-v1": ["Tee"]}
 
 
 def make_env(env_id, resolution, sim_backend):
@@ -201,9 +204,12 @@ def regenerate(args, env_id):
           f"median {np.median(errors) * 100:.2f} cm, max {np.max(errors) * 100:.2f} cm")
 
 
-def maniskill_features(res):
-    ## The same features as the LIBERO datasets
+def maniskill_features(res, objects=None):
+    ## The same features as the LIBERO datasets; with objects (names), also observation.object_state, as LIBERO's
     return {
+        **({"observation.object_state": {  # each object's position and quaternion (w, x, y, z), in the env's frame
+            "dtype": "float32", "shape": (7 * len(objects),),
+            "names": [f"{o}_{c}" for o in objects for c in ["x", "y", "z", "qw", "qx", "qy", "qz"]]}} if objects else {}),
         "observation.images.image": {"dtype": "video", "shape": (res, res, 3), "names": ["height", "width", "channels"]},
         "observation.images.wrist_image": {"dtype": "video", "shape": (res, res, 3), "names": ["height", "width", "channels"]},
         "observation.state": {  # End effector position + axis-angle orientation + gripper joint positions (0: none)
@@ -225,17 +231,28 @@ def push_to_huggingface_lerobot(args):
     files = [h5py.File(os.path.join(args.target_dir, f"{env_id}_regenerated.h5"), "r") for env_id in args.env_ids]
     res = next(iter(files[0]["data"].values()))["agentview_rgb"].shape[1]
     robots = sorted({f["data"].attrs.get("robot", "panda_stick") for f in files})  # PushT's file predates the attribute
+    objects = None
+    if args.object_state:  # every task's objects, in order: one fixed-size vector for every episode
+        objects = [o for env_id in args.env_ids for o in OBJECTS[env_id]]
+        assert len(args.env_ids) == 1, "observation.object_state for one task at a time (each task has its own objects)"
     dataset = LeRobotDataset.create(repo_id=args.hf_repo_id, root=args.lerobot_root, fps=FPS,
-                                    features=maniskill_features(res), robot_type="+".join(robots))
+                                    features=maniskill_features(res, objects), robot_type="+".join(robots))
     dataset.meta.update_chunk_settings(video_files_size_in_mb=args.video_files_size_in_mb)  # many episodes per MP4, as LIBERO and lerobot/droid_1.0.1
     episodes = []
     for env_id, f in zip(args.env_ids, files):
         grp = f["data"]
         goal = grp.attrs["language_instruction"]
+        ## demo_<id> is the demo file's traj_<id>, cut at its first success: its frame j is recorded state j
+        src = h5py.File(os.path.join(DEMO_DIR, env_id, TASKS[env_id][1] + ".h5"), "r") if objects else None
         for name in tqdm.tqdm(sorted(grp.keys(), key=lambda k: int(k.split("_")[1])), desc=f"Exporting {env_id}"):
             demo = {k: v[()] for k, v in grp[name].items()}
-            for j in range(len(demo["actions"])):
+            n = len(demo["actions"])
+            if objects:
+                states = src["traj_" + name.split("_")[1]]["env_states/actors"]
+                object_state = np.concatenate([states[o][:n, :7] for o in OBJECTS[env_id]], axis=1).astype(np.float32)
+            for j in range(n):
                 dataset.add_frame({
+                    **({"observation.object_state": object_state[j]} if objects else {}),
                     "task": goal,
                     "observation.images.image": demo["agentview_rgb"][j],
                     "observation.images.wrist_image": demo["wrist_rgb"][j],
@@ -274,6 +291,8 @@ if __name__ == "__main__":
     parser.add_argument("--hf_repo_id", type=str, help="Hub repo, e.g. gberseth/maniskill_panda_lerobot")
     parser.add_argument("--lerobot_root", type=str, help="Local directory for the LeRobot dataset (must not exist)")
     parser.add_argument("--video_files_size_in_mb", type=float, default=100, help="Start a new MP4 file past this size; lerobot rewrites the whole MP4 to append each episode, so smaller files export faster (lerobot/droid_1.0.1 uses 500)")
+    parser.add_argument("--object_state", action="store_true", help="Also observation.object_state: the poses of the "
+                        "task's OBJECTS, from the demos' recorded env states (one task)")
     parser.add_argument("--no_push", action="store_true", help="Build the LeRobot dataset locally without pushing it")
     args = parser.parse_args()
     if args.step == "regenerate":
